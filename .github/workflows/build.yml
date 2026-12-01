@@ -252,4 +252,4 @@ jobs:
           build/libs/actest-1.0.0.jar
           --repo "$GITHUB_REPOSITORY"
           --title "AC Test ${{ github.run_number }}"
-          --notes "Minecraft 1.21.11 Fabric 
+          --notes "Minecraft 1.21.11 Fabric"
