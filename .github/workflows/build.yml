@@ -1,0 +1,255 @@
+name: Mod derle
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Dosyalari olustur
+        run: |
+          cat > 'settings.gradle' <<'DOSYA_SONU'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'actest'
+          DOSYA_SONU
+          cat > 'gradle.properties' <<'DOSYA_SONU'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          fabric_version=0.140.2+1.21.11
+          DOSYA_SONU
+          cat > 'build.gradle' <<'DOSYA_SONU'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+
+          version = '1.0.0'
+          group = 'dev.actest'
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          java {
+              toolchain.languageVersion = JavaLanguageVersion.of(21)
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 21
+          }
+          DOSYA_SONU
+          mkdir -p 'src/main/java/dev/actest'
+          cat > 'src/main/java/dev/actest/AimTestClient.java' <<'DOSYA_SONU'
+          package dev.actest;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.network.ServerInfo;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.registry.tag.ItemTags;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+          import org.lwjgl.glfw.GLFW;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          import java.util.Locale;
+          import java.util.Set;
+
+          /** Sunucu hile korumasi testi icin aim modu. Yalnizca ALLOWED_SERVERS listesinde calisir. */
+          public class AimTestClient implements ClientModInitializer {
+
+              // ===================== AYARLAR =====================
+              /** KENDI sunucunun adresini buraya yaz (oyunda baglanirken yazdigin gibi, kucuk harfle). */
+              private static final Set<String> ALLOWED_SERVERS = Set.of(
+                      "localhost",
+                      "127.0.0.1",
+                      "smptr42.aternos.me"
+              );
+              private static final double RANGE = 4.5;          // blok
+              private static final float FOV = 90.0f;           // nisangahin etrafindaki toplam aci
+              private static final float MAX_TURN = 15.0f;      // tick basina derece (180 = aninda kilitlenme)
+              private static final double AIM_HEIGHT = 0.7;     // 0 = ayak, 1 = bas ustu
+              // ===================================================
+
+              private static final Logger LOGGER = LoggerFactory.getLogger("actest");
+
+              private KeyBinding toggleKey;
+              private boolean enabled = true;
+              private int lastTargetId = -1;
+
+              @Override
+              public void onInitializeClient() {
+                  toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.actest.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, KeyBinding.Category.MISC));
+
+                  ClientTickEvents.START_CLIENT_TICK.register(this::onTick);
+              }
+
+              private void onTick(MinecraftClient client) {
+                  while (toggleKey.wasPressed()) {
+                      enabled = !enabled;
+                      showMessage(client, "AC Test: " + (enabled ? "ACIK" : "KAPALI"));
+                  }
+
+                  ClientPlayerEntity player = client.player;
+                  if (!enabled || player == null || client.world == null || client.currentScreen != null
+                          || !player.isAlive() || player.isSpectator()
+                          || !player.getMainHandStack().isIn(ItemTags.SWORDS)
+                          || !isAllowedServer(client)) {
+                      lastTargetId = -1;
+                      return;
+                  }
+
+                  LivingEntity target = findTarget(client, player);
+                  if (target == null) {
+                      lastTargetId = -1;
+                      return;
+                  }
+
+                  if (target.getId() != lastTargetId) {
+                      lastTargetId = target.getId();
+                      // Sunucudaki hile korumasi kayitlariyla saat karsilastirmasi icin
+                      LOGGER.info("Hedef: {} (mesafe {})", target.getName().getString(),
+                              String.format(Locale.ROOT, "%.2f", player.distanceTo(target)));
+                  }
+
+                  float[] wanted = rotationTo(player, target);
+                  float yawDiff = MathHelper.wrapDegrees(wanted[0] - player.getYaw());
+                  float pitchDiff = wanted[1] - player.getPitch();
+
+                  player.setYaw(player.getYaw() + MathHelper.clamp(yawDiff, -MAX_TURN, MAX_TURN));
+                  player.setPitch(MathHelper.clamp(
+                          player.getPitch() + MathHelper.clamp(pitchDiff, -MAX_TURN, MAX_TURN), -90.0f, 90.0f));
+              }
+
+              /** Nisangaha en yakin acidaki oyuncuyu veya mannequin'i secer. Oyuncular onceliklidir. */
+              private LivingEntity findTarget(MinecraftClient client, ClientPlayerEntity player) {
+                  LivingEntity best = null;
+                  boolean bestIsPlayer = false;
+                  double bestAngle = Double.MAX_VALUE;
+
+                  for (Entity entity : client.world.getEntities()) {
+                      if (entity == player || !(entity instanceof LivingEntity living)) continue;
+
+                      boolean isPlayer = living instanceof PlayerEntity; // sunucu botlari (sahte oyuncu) dahil
+                      boolean isMannequin = living.getType() == EntityType.MANNEQUIN;
+                      if (!isPlayer && !isMannequin) continue;
+
+                      if (!living.isAlive() || living.isSpectator() || living.isInvisible()) continue;
+                      if (living instanceof PlayerEntity other && (other.isCreative() || player.isTeammate(other))) continue;
+                      if (player.squaredDistanceTo(living) > RANGE * RANGE) continue;
+                      if (!player.canSee(living)) continue; // duvar arkasina kilitlenmez
+
+                      float[] rot = rotationTo(player, living);
+                      double yawDiff = MathHelper.wrapDegrees(rot[0] - player.getYaw());
+                      double pitchDiff = rot[1] - player.getPitch();
+                      double angle = Math.hypot(yawDiff, pitchDiff);
+                      if (angle > FOV / 2.0) continue;
+
+                      boolean better = best == null
+                              || (isPlayer && !bestIsPlayer)
+                              || (isPlayer == bestIsPlayer && angle < bestAngle);
+                      if (better) {
+                          best = living;
+                          bestIsPlayer = isPlayer;
+                          bestAngle = angle;
+                      }
+                  }
+                  return best;
+              }
+
+              /** {yaw, pitch} */
+              private static float[] rotationTo(ClientPlayerEntity player, LivingEntity target) {
+                  Box box = target.getBoundingBox();
+                  Vec3d eyes = player.getEyePos();
+                  double dx = target.getX() - eyes.x;
+                  double dy = box.minY + (box.maxY - box.minY) * AIM_HEIGHT - eyes.y;
+                  double dz = target.getZ() - eyes.z;
+
+                  float yaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
+                  float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+                  return new float[]{yaw, pitch};
+              }
+
+              private static boolean isAllowedServer(MinecraftClient client) {
+                  if (client.isInSingleplayer()) return true;
+                  ServerInfo server = client.getCurrentServerEntry();
+                  if (server == null) return false;
+                  String address = server.address.trim().toLowerCase(Locale.ROOT);
+                  address = address.replaceFirst(":\\d+$", ""); // Aternos portu degisebilir
+                  return ALLOWED_SERVERS.contains(address);
+              }
+
+              private static void showMessage(MinecraftClient client, String message) {
+                  client.inGameHud.setOverlayMessage(Text.literal(message), false);
+              }
+          }
+          DOSYA_SONU
+          mkdir -p 'src/main/resources/assets/actest/lang'
+          cat > 'src/main/resources/assets/actest/lang/en_us.json' <<'DOSYA_SONU'
+          { "key.actest.toggle": "AC Test: aim ac/kapat" }
+          DOSYA_SONU
+          mkdir -p 'src/main/resources/assets/actest/lang'
+          cat > 'src/main/resources/assets/actest/lang/tr_tr.json' <<'DOSYA_SONU'
+          { "key.actest.toggle": "AC Test: aim aç/kapat" }
+          DOSYA_SONU
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/fabric.mod.json' <<'DOSYA_SONU'
+          {
+            "schemaVersion": 1,
+            "id": "actest",
+            "version": "1.0.0",
+            "name": "AC Aim Test",
+            "description": "Kendi sunucunda hile korumasi testi icin aim modu.",
+            "environment": "client",
+            "entrypoints": { "client": ["dev.actest.AimTestClient"] },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          DOSYA_SONU
+      - name: Derle
+        run: gradle build --no-daemon
+      - name: Jar dosyasini yayinla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "derleme-${{ github.run_number }}-${{ github.run_attempt }}"
+          build/libs/actest-1.0.0.jar
+          --repo "$GITHUB_REPOSITORY"
+          --title "AC Test ${{ github.run_number }}"
+          --notes "Minecraft 1.21.11 Fabric 
