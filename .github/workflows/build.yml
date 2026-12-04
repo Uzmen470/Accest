@@ -108,6 +108,7 @@ jobs:
           package com.example.tntfire;
 
           import com.mojang.blaze3d.platform.InputConstants;
+          import java.util.function.Predicate;
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -123,40 +124,35 @@ jobs:
           import net.minecraft.util.Mth;
           import net.minecraft.world.InteractionHand;
           import net.minecraft.world.InteractionResult;
-          import net.minecraft.world.entity.Entity;
-          import net.minecraft.world.entity.EntityType;
           import net.minecraft.world.entity.player.Player;
-          import net.minecraft.world.item.Item;
-          import net.minecraft.world.item.BlockItem;
+          import net.minecraft.world.item.CrossbowItem;
           import net.minecraft.world.item.ItemStack;
           import net.minecraft.world.item.Items;
           import net.minecraft.world.level.Level;
           import net.minecraft.world.level.block.state.BlockState;
-          import net.minecraft.world.phys.AABB;
           import net.minecraft.world.phys.BlockHitResult;
           import net.minecraft.world.phys.Vec3;
 
+          /**
+           * R ile açılır/kapanır. Açıkken ray koyunca (tick = ray konulan tick):
+           *   tick 0 : ray konuldu
+           *   tick 1 : TNT vagonu raya konur
+           *   tick 2 : bakış aşağı iner + çakmakla ateş yakılır (aynı tick)
+           *   tick 3-4 : bakış 2 tickte vagona (ateşin içinden geçecek hizaya) döner
+           *   tick 5 : arbalet ateşlenir
+           *   tick 6 : eski eşya yuvasına dönülür
+           */
           public class TntFireClient implements ClientModInitializer {
-              // Hız ayarları (1 tick = 0,05 saniye). Küçük sayı = daha hızlı.
-              private static final int AIM_DOWN_TICKS = 3;
-              private static final int AIM_BACK_TICKS = 3;
-              // Vagonun dünyada görünmesi için en fazla beklenecek süre.
-              private static final int CART_TIMEOUT_TICKS = 20;
-
-              private enum Phase { IDLE, WAIT_RAIL, WAIT_CART, AIM_DOWN, CLICK, AIM_BACK }
-
               private boolean enabled = false;
-              private Phase phase = Phase.IDLE;
+              private boolean running = false;
               private int ticks = 0;
 
+              private BlockPos clickedPos;
+              private Direction clickedFace;
               private BlockPos railPos;
-              private int cartsBefore;
               private BlockHitResult fireHit;
-              private float startYaw, startPitch, targetYaw, targetPitch;
-              private int previousSlot = -1;
-              // Otomatik mod: ray koyunca vagonu da kendisi koyar, sonda vagona bakar.
-              private boolean autoMode = false;
-              private float endYaw, endPitch;
+              private int originalSlot = -1;
+              private float fireYaw, firePitch, cartYaw, cartPitch;
 
               @Override
               public void onInitializeClient() {
@@ -182,135 +178,81 @@ jobs:
                   });
               }
 
-              /** Ray koyunca (otomatik) ya da elinde TNT vagonuyla raya tıklayınca (elle) sırayı başlatır. */
+              /** Elinde ray varken bir bloğa sağ tıklanınca sırayı başlatır. */
               private InteractionResult onUseBlock(Player player, Level level, InteractionHand hand, BlockHitResult hit) {
-                  if (!enabled || phase != Phase.IDLE || !level.isClientSide() || hand != InteractionHand.MAIN_HAND) {
+                  if (!enabled || running || !level.isClientSide() || hand != InteractionHand.MAIN_HAND) {
                       return InteractionResult.PASS;
                   }
-                  ItemStack held = player.getItemInHand(hand);
-                  BlockPos clicked = hit.getBlockPos();
-
-                  if (held.is(Items.TNT_MINECART) && level.getBlockState(clicked).is(BlockTags.RAILS)) {
-                      autoMode = false;
-                      railPos = clicked.immutable();
-                      cartsBefore = countTntCarts(level, railPos);
-                      ticks = 0;
-                      phase = Phase.WAIT_CART;
-                  } else if (isRailItem(held)) {
-                      if (findSlot(player, Items.TNT_MINECART) < 0 || findSlot(player, Items.FLINT_AND_STEEL) < 0) {
-                          message(player, "§eHızlı erişim çubuğunda TNT vagonu ve çakmak olmalı!");
-                          return InteractionResult.PASS;
-                      }
-                      autoMode = true;
-                      railPos = level.getBlockState(clicked).canBeReplaced()
-                              ? clicked.immutable()
-                              : clicked.relative(hit.getDirection());
-                      ticks = 0;
-                      phase = Phase.WAIT_RAIL;
+                  if (!isRailItem(player.getItemInHand(hand))) {
+                      return InteractionResult.PASS;
                   }
-                  return InteractionResult.PASS; // Oyunun normal davranışına dokunma.
-              }
-
-              private static boolean isRailItem(ItemStack stack) {
-                  return stack.getItem() instanceof BlockItem blockItem
-                          && blockItem.getBlock().defaultBlockState().is(BlockTags.RAILS);
+                  if (findSlot(player, s -> s.is(Items.TNT_MINECART)) < 0
+                          || findSlot(player, s -> s.is(Items.FLINT_AND_STEEL)) < 0
+                          || findSlot(player, TntFireClient::isLoadedCrossbow) < 0) {
+                      message(player, "§eHızlı erişim çubuğunda TNT vagonu, çakmak ve YÜKLÜ arbalet olmalı!");
+                      return InteractionResult.PASS;
+                  }
+                  clickedPos = hit.getBlockPos().immutable();
+                  clickedFace = hit.getDirection();
+                  originalSlot = player.getInventory().getSelectedSlot();
+                  ticks = -1; // bu tick'in sonunda tick() çağrılınca 0 olur
+                  running = true;
+                  return InteractionResult.PASS; // Rayın normal konulmasına dokunma.
               }
 
               private void tick(Minecraft client) {
-                  if (phase == Phase.IDLE) return;
+                  if (!running) return;
 
                   LocalPlayer player = client.player;
-                  if (player == null || client.level == null || client.gameMode == null) {
-                      reset();
-                      return;
-                  }
-                  if (client.screen != null || !player.isAlive()) {
+                  if (player == null || client.level == null || client.gameMode == null
+                          || client.screen != null || !player.isAlive()) {
                       abort(client);
                       return;
                   }
 
                   ticks++;
-                  switch (phase) {
-                      // Ray konduktan 1 tick sonra vagonu koy.
-                      case WAIT_RAIL -> {
-                          if (ticks >= 2 && client.level.getBlockState(railPos).is(BlockTags.RAILS)) {
-                              placeCart(client, player);
-                          } else if (ticks >= CART_TIMEOUT_TICKS) {
-                              reset();
-                          }
-                      }
-                      case WAIT_CART -> {
-                          if (countTntCarts(client.level, railPos) > cartsBefore) {
-                              startAiming(player, client.level);
-                          } else if (ticks >= CART_TIMEOUT_TICKS) {
-                              reset();
-                          }
-                      }
-                      case AIM_DOWN -> {
-                          float t = smooth((float) ticks / AIM_DOWN_TICKS);
-                          look(player, Mth.lerp(t, startYaw, targetYaw), Mth.lerp(t, startPitch, targetPitch));
-                          if (ticks >= AIM_DOWN_TICKS) {
-                              phase = Phase.CLICK;
-                              ticks = 0;
-                          }
-                      }
-                      // Bir tick sonra tıkla: böylece sunucu yeni bakış yönünü almış olur.
-                      case CLICK -> {
-                          look(player, targetYaw, targetPitch);
-                          lightFire(client, player);
-                          phase = Phase.AIM_BACK;
-                          ticks = 0;
-                      }
-                      case AIM_BACK -> {
-                          restoreSlot(player);
-                          float t = smooth((float) ticks / AIM_BACK_TICKS);
-                          look(player, Mth.lerp(t, targetYaw, endYaw), Mth.lerp(t, targetPitch, endPitch));
-                          if (ticks >= AIM_BACK_TICKS) reset();
-                      }
+                  switch (ticks) {
+                      case 1 -> placeCart(client, player);
+                      case 2 -> lightFire(client, player);
+                      case 3, 4 -> aimAtCart(player, (ticks - 2) / 2.0F);
+                      case 5 -> shoot(client, player);
+                      case 6 -> finish(player);
                       default -> { }
                   }
               }
 
+              // ---- tick 1: vagonu koy ----
               private void placeCart(Minecraft client, LocalPlayer player) {
-                  int cartSlot = findSlot(player, Items.TNT_MINECART);
-                  if (cartSlot < 0) {
-                      reset();
+                  BlockPos side = clickedPos.relative(clickedFace);
+                  if (isRail(client.level, side)) {
+                      railPos = side;
+                  } else if (isRail(client.level, clickedPos)) {
+                      railPos = clickedPos;
+                  } else {
+                      message(player, "§eRay bulunamadı, işlem iptal.");
+                      abort(client);
                       return;
                   }
-                  int original = player.getInventory().getSelectedSlot();
-                  previousSlot = original;
-                  player.getInventory().setSelectedSlot(cartSlot);
 
+                  int slot = findSlot(player, s -> s.is(Items.TNT_MINECART));
+                  if (slot < 0) {
+                      abort(client);
+                      return;
+                  }
+                  player.getInventory().setSelectedSlot(slot);
                   Vec3 top = new Vec3(railPos.getX() + 0.5, railPos.getY() + 0.125, railPos.getZ() + 0.5);
                   InteractionResult result = client.gameMode.useItemOn(player, InteractionHand.MAIN_HAND,
                           new BlockHitResult(top, Direction.UP, railPos, false));
                   if (result.consumesAction()) {
                       player.swing(InteractionHand.MAIN_HAND);
                   }
-
-                  startAiming(player, client.level);
-                  if (phase == Phase.IDLE) { // ateş yakılamadı, eşyayı geri al
-                      player.getInventory().setSelectedSlot(original);
-                  }
               }
 
-              private static float[] anglesTo(Vec3 eye, Vec3 point) {
-                  double x = point.x - eye.x;
-                  double y = point.y - eye.y;
-                  double z = point.z - eye.z;
-                  float yaw = (float) Math.toDegrees(Math.atan2(z, x)) - 90.0F;
-                  float pitch = (float) -Math.toDegrees(Math.atan2(y, Math.sqrt(x * x + z * z)));
-                  return new float[] { yaw, pitch };
-              }
+              // ---- tick 2: bakışı aşağı indir + ateş yak ----
+              private void lightFire(Minecraft client, LocalPlayer player) {
+                  Level level = client.level;
 
-              private void startAiming(LocalPlayer player, Level level) {
-                  if (findFlintSlot(player) < 0) {
-                      message(player, "§eHızlı erişim çubuğunda çakmak yok!");
-                      reset();
-                      return;
-                  }
-
-                  // Rayın oyuncuya bakan tarafındaki yön (kuzey/güney/doğu/batı).
+                  // Rayın oyuncuya bakan tarafı.
                   double dx = player.getX() - (railPos.getX() + 0.5);
                   double dz = player.getZ() - (railPos.getZ() + 0.5);
                   Direction toPlayer = Math.abs(dx) > Math.abs(dz)
@@ -318,7 +260,6 @@ jobs:
                           : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
                   BlockPos front = railPos.relative(toPlayer);
 
-                  // Aynı seviye, bir alt ve bir üst seviye denenir (basamaklı zemin için).
                   BlockPos firePos = null;
                   for (BlockPos candidate : new BlockPos[] { front, front.below(), front.above() }) {
                       BlockPos support = candidate.below();
@@ -331,106 +272,107 @@ jobs:
                   }
                   if (firePos == null) {
                       message(player, "§eRayın önünde ateş yakılacak uygun yer yok.");
-                      reset();
+                      abort(client);
                       return;
                   }
 
                   BlockPos support = firePos.below();
-                  Vec3 point = new Vec3(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5);
+                  Vec3 firePoint = new Vec3(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5);
                   Vec3 eye = player.getEyePosition();
-                  if (eye.distanceTo(point) > player.blockInteractionRange()) {
+                  if (eye.distanceTo(firePoint) > player.blockInteractionRange()) {
                       message(player, "§eAteş yakılacak blok çok uzak.");
-                      reset();
+                      abort(client);
                       return;
                   }
-                  fireHit = new BlockHitResult(point, Direction.UP, support, false);
+                  fireHit = new BlockHitResult(firePoint, Direction.UP, support, false);
 
-                  float[] fireAngles = anglesTo(eye, point);
+                  // Bakışlar: önce ateş noktası, sonra vagonun tam ortası (ok ateşten geçip vagona gider).
+                  float[] a = anglesTo(eye, firePoint);
+                  float[] c = anglesTo(eye, new Vec3(railPos.getX() + 0.5, railPos.getY() + 0.4, railPos.getZ() + 0.5));
+                  fireYaw = player.getYRot() + Mth.wrapDegrees(a[0] - player.getYRot());
+                  firePitch = a[1];
+                  cartYaw = fireYaw + Mth.wrapDegrees(c[0] - fireYaw);
+                  cartPitch = c[1];
 
-                  startYaw = player.getYRot();
-                  startPitch = player.getXRot();
-                  targetYaw = startYaw + Mth.wrapDegrees(fireAngles[0] - startYaw); // en kısa yoldan dön
-                  targetPitch = fireAngles[1];
-
-                  if (autoMode) {
-                      // Son bakış: tam vagonun ortası. Buradan atılan ok ateşten geçip vagona gider.
-                      Vec3 cart = new Vec3(railPos.getX() + 0.5, railPos.getY() + 0.35, railPos.getZ() + 0.5);
-                      float[] cartAngles = anglesTo(eye, cart);
-                      endYaw = targetYaw + Mth.wrapDegrees(cartAngles[0] - targetYaw);
-                      endPitch = cartAngles[1];
-                  } else {
-                      endYaw = startYaw;
-                      endPitch = startPitch;
+                  int flint = findSlot(player, s -> s.is(Items.FLINT_AND_STEEL));
+                  if (flint < 0) {
+                      abort(client);
+                      return;
                   }
-                  phase = Phase.AIM_DOWN;
-                  ticks = 0;
-              }
-
-              private void lightFire(Minecraft client, LocalPlayer player) {
-                  int flintSlot = findFlintSlot(player);
-                  if (flintSlot < 0) return;
-
-                  if (previousSlot < 0) previousSlot = player.getInventory().getSelectedSlot();
-                  player.getInventory().setSelectedSlot(flintSlot);
-
+                  look(player, fireYaw, firePitch);
+                  player.getInventory().setSelectedSlot(flint);
                   InteractionResult result = client.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, fireHit);
                   if (result.consumesAction()) {
                       player.swing(InteractionHand.MAIN_HAND);
                   }
               }
 
-              private static int findFlintSlot(LocalPlayer player) {
+              // ---- tick 3-4: bakışı vagona odakla (2 tick) ----
+              private void aimAtCart(LocalPlayer player, float t) {
+                  look(player, Mth.lerp(t, fireYaw, cartYaw), Mth.lerp(t, firePitch, cartPitch));
+              }
+
+              // ---- tick 5: arbaleti ateşle ----
+              private void shoot(Minecraft client, LocalPlayer player) {
+                  look(player, cartYaw, cartPitch);
+                  int slot = findSlot(player, TntFireClient::isLoadedCrossbow);
+                  if (slot < 0) {
+                      message(player, "§eYüklü arbalet bulunamadı.");
+                      abort(client);
+                      return;
+                  }
+                  player.getInventory().setSelectedSlot(slot);
+                  client.gameMode.useItem(player, InteractionHand.MAIN_HAND);
+              }
+
+              // ---- tick 6: eşyayı geri al, bitir (bakış vagonda kalır) ----
+              private void finish(LocalPlayer player) {
+                  if (originalSlot >= 0) player.getInventory().setSelectedSlot(originalSlot);
+                  running = false;
+                  originalSlot = -1;
+              }
+
+              private void abort(Minecraft client) {
+                  if (client.player != null && originalSlot >= 0) {
+                      client.player.getInventory().setSelectedSlot(originalSlot);
+                  }
+                  running = false;
+                  originalSlot = -1;
+              }
+
+              // ---- yardımcılar ----
+              private static boolean isRail(Level level, BlockPos pos) {
+                  return level.getBlockState(pos).is(BlockTags.RAILS);
+              }
+
+              private static boolean isRailItem(ItemStack s) {
+                  return s.is(Items.RAIL) || s.is(Items.POWERED_RAIL)
+                          || s.is(Items.DETECTOR_RAIL) || s.is(Items.ACTIVATOR_RAIL);
+              }
+
+              private static boolean isLoadedCrossbow(ItemStack s) {
+                  return s.is(Items.CROSSBOW) && CrossbowItem.isCharged(s);
+              }
+
+              private static int findSlot(Player player, Predicate<ItemStack> test) {
                   for (int slot = 0; slot < 9; slot++) {
-                      if (player.getInventory().getItem(slot).is(Items.FLINT_AND_STEEL)) return slot;
+                      if (test.test(player.getInventory().getItem(slot))) return slot;
                   }
                   return -1;
               }
 
-              private static int findSlot(Player player, Item item) {
-                  for (int slot = 0; slot < 9; slot++) {
-                      if (player.getInventory().getItem(slot).is(item)) return slot;
-                  }
-                  return -1;
-              }
-
-              private static int countTntCarts(Level level, BlockPos pos) {
-                  return level.getEntities((Entity) null, new AABB(pos).inflate(0.5),
-                          entity -> entity.getType() == EntityType.TNT_MINECART).size();
+              private static float[] anglesTo(Vec3 eye, Vec3 point) {
+                  double x = point.x - eye.x;
+                  double y = point.y - eye.y;
+                  double z = point.z - eye.z;
+                  float yaw = (float) Math.toDegrees(Math.atan2(z, x)) - 90.0F;
+                  float pitch = (float) -Math.toDegrees(Math.atan2(y, Math.sqrt(x * x + z * z)));
+                  return new float[] { yaw, pitch };
               }
 
               private static void look(LocalPlayer player, float yaw, float pitch) {
                   player.setYRot(yaw);
                   player.setXRot(Mth.clamp(pitch, -90.0F, 90.0F));
-              }
-
-              /** Yumuşak başlayıp yumuşak biten hareket. */
-              private static float smooth(float t) {
-                  t = Mth.clamp(t, 0.0F, 1.0F);
-                  return t * t * (3.0F - 2.0F * t);
-              }
-
-              private void restoreSlot(LocalPlayer player) {
-                  if (previousSlot >= 0) {
-                      player.getInventory().setSelectedSlot(previousSlot);
-                      previousSlot = -1;
-                  }
-              }
-
-              /** Sırayı yarıda keser; eşyayı ve bakışı eski haline getirir. */
-              private void abort(Minecraft client) {
-                  if (client.player != null) {
-                      restoreSlot(client.player);
-                      if (phase == Phase.AIM_DOWN || phase == Phase.CLICK || phase == Phase.AIM_BACK) {
-                          look(client.player, startYaw, startPitch);
-                      }
-                  }
-                  reset();
-              }
-
-              private void reset() {
-                  phase = Phase.IDLE;
-                  ticks = 0;
-                  previousSlot = -1;
               }
 
               private static void message(Player player, String text) {
